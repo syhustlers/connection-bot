@@ -5,6 +5,8 @@ import random
 import asyncio
 import logging
 import copy
+import shutil
+import tempfile
 from html import escape as html_escape, unescape as html_unescape
 from datetime import datetime
 from urllib.parse import quote
@@ -19,7 +21,7 @@ from telegram import (
 from telegram.error import Forbidden, BadRequest, RetryAfter
 from telegram.ext import (
     ApplicationBuilder, ContextTypes, CommandHandler,
-    CallbackQueryHandler, MessageHandler, filters
+    CallbackQueryHandler, MessageHandler, ChatJoinRequestHandler, filters
 )
 
 from database import (
@@ -32,9 +34,12 @@ from database import (
     log_broadcast_click, create_broadcast, finish_broadcast,
     get_recent_broadcasts, get_broadcast_click_detail, get_untracked_click_total,
     set_user_requested_country, get_top_requested_countries, get_requested_countries_total,
+    db_summary, live_db_summary, create_backup_copy, compress_file, prepare_plain_db, restore_from_file,
     track_user_message, get_expired_messages, delete_tracked_messages_by_ids,
     get_broadcast_users, mark_user_blocked, get_blocked_count,
     set_profile_file_id, get_profile_file_ids, get_extra_profile_keys, profile_unique_id_exists,
+    get_profile_media_rows, delete_profile_media,
+    get_setting, set_setting, mark_channel_approved, is_channel_approved,
     DB_PATH
 )
 
@@ -96,7 +101,7 @@ COUNTRY_CONFIG = {
     },
     "Zimbabwe": {
         "flag": "🇿🇼",
-        "price_label": "ZIM",
+        "price_label": "ZM",
         "pay_url": "https://host.stanymaxhub.online/pay/connection-bot-subscription-mwrgc952",
         "site_url": "https://www.exoticzimbabwe.com",
         "site_name": "Exotic Zimbabwe",
@@ -114,7 +119,8 @@ COUNTRY_CONFIG = {
 
 DEFAULT_COUNTRY = "Tanzania"
 TARGET_SITE = COUNTRY_CONFIG[DEFAULT_COUNTRY]["site_url"]
-REQUIRED_CHANNEL = "@connectiontzz"
+# Private channel users must join (the main bot is its admin and auto-approves join requests)
+REQUIRED_CHANNEL_LINK = os.environ.get("REQUIRED_CHANNEL_LINK") or "https://t.me/+8xPhEpddOE0yYTc0"
 
 TWO_DAYS_SECONDS = 48 * 3600
 
@@ -127,6 +133,7 @@ active_step_prompts = {}  # {user_id: {"chat_id": int, "message_id": int}}
 
 # Admin pending input modes
 ADMIN_MODE_BROADCAST = "broadcast"
+ADMIN_MODE_RESTORE = "restore_db"
 ADMIN_MODE_BTN_LABEL = "btn_label"
 ADMIN_MODE_BTN_URL = "btn_url"
 ADMIN_MODE_BTN_EDIT_LABEL = "btn_edit_label"
@@ -664,11 +671,81 @@ def get_language_keyboard():
     ]])
 
 
-async def check_membership(bot, user_id):
-    if not REQUIRED_CHANNEL:
-        return True
+def get_required_channel_id():
+    """Numeric id of the private channel. Set REQUIRED_CHANNEL_ID on Render, or the bot learns it by itself."""
+    raw = os.environ.get("REQUIRED_CHANNEL_ID") or get_setting("required_channel_id")
     try:
-        member = await bot.get_chat_member(chat_id=REQUIRED_CHANNEL, user_id=int(user_id))
+        return int(raw) if raw else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _invite_hash(link):
+    m = re.search(r"(?:\+|joinchat/)([A-Za-z0-9_\-]+)", (link or "").strip())
+    return m.group(1) if m else ""
+
+
+def same_invite_link(seen, expected):
+    """Telegram may show invite links created by other admins in a shortened form, so compare the start."""
+    a, b = _invite_hash(seen), _invite_hash(expected)
+    return len(a) >= 8 and len(b) >= 8 and (b.startswith(a) or a.startswith(b))
+
+
+async def learn_required_channel(bot, chat):
+    """Remember the private channel's id when the admin is an admin there (proves it is really our channel)."""
+    if get_required_channel_id() is not None or getattr(chat, "type", None) != "channel" or chat.id == PROFILE_CHANNEL_ID:
+        return False
+    try:
+        member = await bot.get_chat_member(chat_id=chat.id, user_id=int(ADMIN_ID))
+    except Exception:
+        return False
+    if member.status not in ("creator", "administrator"):
+        return False
+    set_setting("required_channel_id", chat.id)
+    logger.info(f"Required channel learned: {chat.id}")
+    return True
+
+
+async def on_join_request(update, context):
+    """Auto-approve people who ask to join the required private channel."""
+    req = update.chat_join_request
+    if not req:
+        return
+    chat = req.chat
+    if chat.id == PROFILE_CHANNEL_ID:
+        return
+    if get_required_channel_id() is None:
+        seen = getattr(getattr(req, "invite_link", None), "invite_link", "") or ""
+        if same_invite_link(seen, REQUIRED_CHANNEL_LINK):
+            set_setting("required_channel_id", chat.id)
+            logger.info(f"Required channel learned from join request: {chat.id}")
+        else:
+            await learn_required_channel(context.bot, chat)
+    if chat.id != get_required_channel_id():
+        return
+    try:
+        await context.bot.approve_chat_join_request(chat_id=chat.id, user_id=req.from_user.id)
+        mark_channel_approved(req.from_user.id)
+    except Exception as exc:
+        logger.warning(f"Could not approve join request of {req.from_user.id}: {exc}")
+
+
+async def on_other_channel_post(update, context):
+    """A post in the required channel (by the admin) lets the bot learn that channel's id."""
+    post = update.channel_post
+    if post and post.chat:
+        await learn_required_channel(context.bot, post.chat)
+
+
+async def check_membership(bot, user_id):
+    if not REQUIRED_CHANNEL_LINK:
+        return True
+    channel_id = get_required_channel_id()
+    if channel_id is None:
+        # id not known yet: trust people the bot has approved itself
+        return is_channel_approved(user_id)
+    try:
+        member = await bot.get_chat_member(chat_id=channel_id, user_id=int(user_id))
         if member.status in ["member", "administrator", "creator"]:
             return True
     except Exception:
@@ -940,12 +1017,12 @@ async def age_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         join_text = (
             "📢 <b>JOIN OUR OFFICIAL CHANNEL FIRST!</b>\n\n"
             "To continue using this bot, please join our official channel below:\n\n"
-            "👉 <a href=\"https://t.me/+bzfch28eGzg4ZDVk\">Join Connection TZZ</a>\n\n"
+            "👉 <a href=\"" + REQUIRED_CHANNEL_LINK + "\">Join Connection TZZ</a>\n\n"
             "Once joined, tap 'Check Membership' below:"
             if lang == "en"
             else "📢 <b>LAZIMA UJIUNGE NA CHANNEL YETU KWANZA!</b>\n\n"
             "Ili kuendelea kutumia bot hii, tafadhali jiunge na channel yetu rasmi hapa chini:\n\n"
-            "👉 <a href=\"https://t.me/+bzfch28eGzg4ZDVk\">Jiunge na Connection TZZ</a>\n\n"
+            "👉 <a href=\"" + REQUIRED_CHANNEL_LINK + "\">Jiunge na Connection TZZ</a>\n\n"
             "Baada ya kujiunga, bonyeza kitufe cha 'Kagua Uanachama' hapa chini:"
         )
         btn_join = "📢 JOIN CHANNEL" if lang == "en" else "📢 JIUNGE NA CHANNEL"
@@ -956,7 +1033,7 @@ async def age_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             join_text,
             disable_web_page_preview=True,
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton(btn_join, url="https://t.me/+bzfch28eGzg4ZDVk")],
+                [InlineKeyboardButton(btn_join, url=REQUIRED_CHANNEL_LINK)],
                 [InlineKeyboardButton(btn_check, callback_data="check_sub")]
             ])
         )
@@ -1612,9 +1689,50 @@ def get_admin_home_text_and_kb():
          InlineKeyboardButton("👥 Watumiaji", callback_data="admin_users")],
         [InlineKeyboardButton("📢 Rich Broadcast", callback_data="admin_broadcast_menu"),
          InlineKeyboardButton("📈 Link Clicks", callback_data="admin_clicks")],
+        [InlineKeyboardButton("📦 Backup DB", callback_data="admin_backup"),
+         InlineKeyboardButton("♻️ Restore DB", callback_data="admin_restore")],
         [InlineKeyboardButton("🔄 Safisha Mfumo", callback_data="admin_clean")]
     ])
     return text, kb
+
+
+def _mb(n):
+    return f"{(n or 0) / (1024 * 1024):.1f} MB"
+
+
+def db_summary_lines(s):
+    def v(x):
+        return "-" if x is None else str(x)
+    return (
+        f"👥 Watumiaji: <b>{v(s['users'])}</b>  ·  ✅ Activated: <b>{v(s['activated'])}</b>\n"
+        f"🚫 Blocked: <b>{v(s['blocked'])}</b>  ·  🖼 Picha za profile: <b>{v(s['profile_pictures'])}</b>\n"
+        f"👀 Seen: <b>{v(s['seen_images'])}</b>  ·  🤝 Referrals: <b>{v(s['referrals'])}</b>\n"
+        f"💾 Ukubwa: <b>{_mb(s['size_bytes'])}</b>"
+    )
+
+
+async def send_db_backup(bot, chat_id):
+    """Make a consistent compressed backup and send it to the admin. Returns (sent, summary, gz_size)."""
+    tmpdir = tempfile.mkdtemp(prefix="dbbackup_")
+    try:
+        plain = os.path.join(tmpdir, "backup.db")
+        await asyncio.to_thread(create_backup_copy, plain)
+        summary = await asyncio.to_thread(db_summary, plain)
+        stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        gz_path = os.path.join(tmpdir, f"bot_backup_{stamp}.db.gz")
+        await asyncio.to_thread(compress_file, plain, gz_path)
+        gz_size = os.path.getsize(gz_path)
+        if gz_size > 49 * 1024 * 1024:
+            return False, summary, gz_size
+        with open(gz_path, "rb") as fh:
+            await bot.send_document(
+                chat_id=chat_id, document=fh, filename=os.path.basename(gz_path),
+                caption=f"📦 <b>DATABASE BACKUP</b>\n{stamp} UTC\n\n" + db_summary_lines(summary),
+                parse_mode="HTML"
+            )
+        return True, summary, gz_size
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def requested_countries_block(limit=10):
@@ -2222,6 +2340,69 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, mai
             )
         return
 
+    # ---------- Database backup / restore ----------
+    menu_kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 RUDI KWENYE MENYU", callback_data="admin_home")]])
+
+    if data == "admin_backup":
+        await safe_edit_text(query.message, "⏳ Inatengeneza backup... subiri kidogo.")
+        try:
+            sent, summary, gz_size = await send_db_backup(context.bot, query.message.chat_id)
+        except Exception as exc:
+            logger.warning(f"Backup failed: {exc}")
+            await safe_edit_text(query.message, f"❌ Backup imeshindikana: <code>{html_escape(str(exc))[:200]}</code>", reply_markup=menu_kb)
+            return
+        if sent:
+            await safe_edit_text(
+                query.message,
+                "✅ <b>BACKUP IMETUMWA</b> (faili liko kwenye chat hii).\n\n" + db_summary_lines(summary) +
+                f"\n📎 Faili: <b>{_mb(gz_size)}</b>\n\n💡 Lihifadhi: bonyeza faili → Forward → <b>Saved Messages</b>.",
+                reply_markup=menu_kb
+            )
+        else:
+            await safe_edit_text(
+                query.message,
+                f"⚠️ Backup ni kubwa mno kutumwa kwa Telegram (<b>{_mb(gz_size)}</b>, kikomo 50 MB).\n\n" + db_summary_lines(summary),
+                reply_markup=menu_kb
+            )
+        return
+
+    if data == "admin_restore":
+        context.user_data["admin_mode"] = ADMIN_MODE_RESTORE
+        await safe_edit_text(
+            query.message,
+            "♻️ <b>RESTORE DATABASE</b>\n\n"
+            "Tuma hapa faili la backup (<code>.db.gz</code> au <code>.db</code>) kama <b>document</b> (hadi 20 MB).\n\n"
+            "Utaona muhtasari wake kabla ya kuthibitisha. Kurejesha kunafuta data ya sasa na kuweka ya backup.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Ghairi", callback_data="admin_home")]])
+        )
+        return
+
+    if data == "admin_restore_confirm":
+        plain = context.user_data.pop("restore_path", None)
+        tmpdir = context.user_data.pop("restore_tmpdir", None)
+        context.user_data.pop("admin_mode", None)
+        if not plain or not os.path.exists(plain):
+            await safe_edit_text(query.message, "❌ Hakuna faili la kurejesha. Anza tena kwa <b>Restore DB</b>.", reply_markup=menu_kb)
+            return
+        await safe_edit_text(query.message, "⏳ Inarejesha database... usiguse chochote.")
+        try:
+            await asyncio.to_thread(restore_from_file, plain)
+            after = await asyncio.to_thread(live_db_summary)
+        except Exception as exc:
+            logger.warning(f"Restore failed: {exc}")
+            await safe_edit_text(query.message, f"❌ Restore imeshindikana: <code>{html_escape(str(exc))[:200]}</code>", reply_markup=menu_kb)
+            return
+        finally:
+            if tmpdir:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+        await safe_edit_text(
+            query.message,
+            "✅ <b>DATABASE IMEREJESHWA</b>\n\n" + db_summary_lines(after) +
+            "\n\nAngalia namba hizi zinalingana na backup yako.",
+            reply_markup=menu_kb
+        )
+        return
+
     # ---------- Link click tracking ----------
     if data == "admin_clicks":
         rows = get_recent_broadcasts(8)
@@ -2291,6 +2472,48 @@ async def admin_message_router(update: Update, context: ContextTypes.DEFAULT_TYP
     mode = context.user_data.get("admin_mode")
     chat_id = msg.chat_id
     draft = get_draft(admin_uid)
+
+    # ----- restore: receive the backup file -----
+    if mode == ADMIN_MODE_RESTORE:
+        cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Ghairi", callback_data="admin_home")]])
+        doc = msg.document
+        if not doc:
+            await msg.reply_text("⚠️ Tuma faili la backup kama <b>document</b> (<code>.db.gz</code> au <code>.db</code>).",
+                                 parse_mode="HTML", reply_markup=cancel_kb)
+            return
+        if doc.file_size and doc.file_size > 20 * 1024 * 1024:
+            await msg.reply_text("❌ Faili ni kubwa kuliko 20 MB — Telegram hairuhusu bot kulipakua. Nijulishe ukubwa wake.",
+                                 reply_markup=cancel_kb)
+            return
+        old_dir = context.user_data.pop("restore_tmpdir", None)
+        if old_dir:
+            shutil.rmtree(old_dir, ignore_errors=True)
+        tmpdir = tempfile.mkdtemp(prefix="dbrestore_")
+        try:
+            tg_file = await context.bot.get_file(doc.file_id)
+            raw_path = os.path.join(tmpdir, "upload.bin")
+            await tg_file.download_to_drive(raw_path)
+            plain = await asyncio.to_thread(prepare_plain_db, raw_path, os.path.join(tmpdir, "restore.db"))
+            summary = await asyncio.to_thread(db_summary, plain)
+            current = await asyncio.to_thread(live_db_summary)
+        except Exception as exc:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            await msg.reply_text(f"❌ Faili halifai: <code>{html_escape(str(exc))[:200]}</code>", parse_mode="HTML", reply_markup=cancel_kb)
+            return
+        context.user_data["restore_path"] = plain
+        context.user_data["restore_tmpdir"] = tmpdir
+        await msg.reply_text(
+            "♻️ <b>BACKUP IMEPOKELEWA</b> ✅ (faili ni sahihi)\n\n"
+            "📦 <b>Ndani ya backup:</b>\n" + db_summary_lines(summary) +
+            "\n\n🗄 <b>Database ya sasa:</b>\n" + db_summary_lines(current) +
+            "\n\n⚠️ Kurejesha kutafuta data ya sasa na kuweka ya backup.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Rejesha Sasa", callback_data="admin_restore_confirm")],
+                [InlineKeyboardButton("❌ Ghairi", callback_data="admin_home")],
+            ])
+        )
+        return
 
     # ----- button builder steps -----
     if mode in (ADMIN_MODE_BTN_LABEL, ADMIN_MODE_BTN_EDIT_LABEL):
@@ -2469,36 +2692,50 @@ def _retry_seconds(err):
 
 
 async def sync_profile_media(main_app, admin_app=None):
-    """One-time (resumable): post each IMAGES link into the private channel and remember its file_id."""
+    """Resumable: make sure every picture is posted in the CURRENT storage channel and save its file_id.
+    If the channel was changed, everything is posted again into the new one."""
     if not PROFILE_CHANNEL_ID:
         return
-    stored = get_profile_file_ids()
-    todo = [u for u in dict.fromkeys(IMAGES) if u not in stored]
-    if not todo:
-        logger.info("Profile channel sync: all %d pictures already stored.", len(stored))
+    current = str(PROFILE_CHANNEL_ID)
+    rows = get_profile_media_rows()
+    jobs = []   # (key, what_to_send, is_extra)
+    for url in dict.fromkeys(IMAGES):
+        if rows.get(url, (None, 0, None))[2] != current:
+            jobs.append((url, url, False))
+    for key, (fid, extra, ch) in rows.items():
+        if extra and ch != current:
+            jobs.append((key, fid, True))
+    if not jobs:
+        logger.info("Profile channel sync: all %d pictures already stored.", len(rows))
         return
 
-    logger.info("Profile channel sync: posting %d pictures to the channel...", len(todo))
-    done, failed, consecutive_fail, aborted = 0, [], 0, False
-    for url in todo:
+    logger.info("Profile channel sync: posting %d pictures to the channel...", len(jobs))
+    done, failed, dropped, consecutive_fail, aborted = 0, [], 0, 0, False
+    for key, ref, is_extra in jobs:
         ok = False
         for _attempt in range(2):
             try:
-                msg = await main_app.bot.send_photo(chat_id=PROFILE_CHANNEL_ID, photo=url)
+                msg = await main_app.bot.send_photo(chat_id=PROFILE_CHANNEL_ID, photo=ref)
                 photo = msg.photo[-1]
-                set_profile_file_id(url, photo.file_id, photo.file_unique_id)
+                set_profile_file_id(key, photo.file_id, photo.file_unique_id, extra=is_extra, channel_id=current)
                 ok = True
                 break
             except RetryAfter as e:
                 await asyncio.sleep(_retry_seconds(e) + 1)
+            except BadRequest as e:
+                logger.warning("Profile sync failed for %s: %s", key, e)
+                if is_extra:
+                    delete_profile_media(key)   # old picture can no longer be copied: remove it from the rotation
+                    dropped += 1
+                break
             except Exception as e:
-                logger.warning("Profile sync failed for %s: %s", url, e)
+                logger.warning("Profile sync failed for %s: %s", key, e)
                 break
         if ok:
             done += 1
             consecutive_fail = 0
         else:
-            failed.append(url)
+            failed.append(key)
             consecutive_fail += 1
             if consecutive_fail >= 3:
                 aborted = True
@@ -2512,9 +2749,10 @@ async def sync_profile_media(main_app, admin_app=None):
         )
     else:
         text = (
-            "✅ <b>Picha za profile zimewekwa kwenye channel.</b>\n"
+            "✅ <b>Picha za profile zimewekwa kwenye channel mpya.</b>\n"
             f"📤 Zimefanikiwa: <code>{done}</code>\n"
             f"❌ Zimeshindikana: <code>{len(failed)}</code>"
+            + (f"\n🗑 Zilizoondolewa (hazikuweza kunakiliwa): <code>{dropped}</code>" if dropped else "")
         )
     logger.info("Profile channel sync finished: done=%d failed=%d aborted=%s", done, len(failed), aborted)
     if ADMIN_ID:
@@ -2536,7 +2774,7 @@ async def profile_channel_post(update, context):
     photo = post.photo[-1]
     if profile_unique_id_exists(photo.file_unique_id):
         return
-    set_profile_file_id(f"tg:{photo.file_unique_id}", photo.file_id, photo.file_unique_id, extra=True)
+    set_profile_file_id(f"tg:{photo.file_unique_id}", photo.file_id, photo.file_unique_id, extra=True, channel_id=PROFILE_CHANNEL_ID)
     logger.info("New profile picture added from channel: tg:%s", photo.file_unique_id)
 
 
@@ -2583,6 +2821,9 @@ async def main():
     admin_app.add_error_handler(on_error)
 
     # Admin Bot Handlers
+    main_app.add_handler(ChatJoinRequestHandler(on_join_request))
+    main_app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, on_other_channel_post))
+
     admin_app.add_handler(CommandHandler("start", admin_start))
     admin_app.add_handler(CallbackQueryHandler(lambda u, c: admin_callback(u, c, main_app)))
     admin_app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, admin_message_router))
@@ -2592,7 +2833,9 @@ async def main():
     await main_app.start()
     await admin_app.start()
 
-    await main_app.updater.start_polling()
+    await main_app.updater.start_polling(
+        allowed_updates=["message", "callback_query", "channel_post", "chat_join_request"]
+    )
     await admin_app.updater.start_polling()
 
     asyncio.create_task(background_automation_loop(main_app))
@@ -2606,4 +2849,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-    
