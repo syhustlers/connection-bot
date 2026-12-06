@@ -43,7 +43,7 @@ MAIN_BOT_TOKEN = os.environ.get("MAIN_BOT_TOKEN", "")
 ADMIN_BOT_TOKEN = os.environ.get("ADMIN_BOT_TOKEN", "")
 ADMIN_ID = os.environ.get("ADMIN_ID", "")
 # Private channel where the bot keeps the profile pictures (main bot must be an admin there)
-PROFILE_CHANNEL_ID = int(os.environ.get("PROFILE_CHANNEL_ID") or "-1004399690789")
+PROFILE_CHANNEL_ID = int(os.environ.get("PROFILE_CHANNEL_ID") or "-1005891214514")
 DEFAULT_ACTIVATION_CODE = "vip_unlock_9842"
 ACTIVATION_SECRET_CODE = (os.environ.get("ACTIVATION_SECRET_CODE") or DEFAULT_ACTIVATION_CODE).strip()
 ACTIVATION_CODES = {code for code in (DEFAULT_ACTIVATION_CODE, ACTIVATION_SECRET_CODE) if code}
@@ -940,12 +940,12 @@ async def age_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         join_text = (
             "📢 <b>JOIN OUR OFFICIAL CHANNEL FIRST!</b>\n\n"
             "To continue using this bot, please join our official channel below:\n\n"
-            "👉 <a href=\"https://t.me/connectiontzz\">Join Connection TZZ</a>\n\n"
+            "👉 <a href=\"https://t.me/+bzfch28eGzg4ZDVk\">Join Connection TZZ</a>\n\n"
             "Once joined, tap 'Check Membership' below:"
             if lang == "en"
             else "📢 <b>LAZIMA UJIUNGE NA CHANNEL YETU KWANZA!</b>\n\n"
             "Ili kuendelea kutumia bot hii, tafadhali jiunge na channel yetu rasmi hapa chini:\n\n"
-            "👉 <a href=\"https://t.me/connectiontzz\">Jiunge na Connection TZZ</a>\n\n"
+            "👉 <a href=\"https://t.me/+bzfch28eGzg4ZDVk\">Jiunge na Connection TZZ</a>\n\n"
             "Baada ya kujiunga, bonyeza kitufe cha 'Kagua Uanachama' hapa chini:"
         )
         btn_join = "📢 JOIN CHANNEL" if lang == "en" else "📢 JIUNGE NA CHANNEL"
@@ -956,7 +956,7 @@ async def age_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             join_text,
             disable_web_page_preview=True,
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton(btn_join, url="https://t.me/connectiontzz")],
+                [InlineKeyboardButton(btn_join, url="https://t.me/+bzfch28eGzg4ZDVk")],
                 [InlineKeyboardButton(btn_check, callback_data="check_sub")]
             ])
         )
