@@ -1,6 +1,9 @@
 import os
+import gzip
+import shutil
 import sqlite3
 from datetime import datetime
+from urllib.parse import quote as _url_quote
 
 
 def _resolve_db_path():
@@ -85,7 +88,19 @@ def init_db():
                 image_key TEXT PRIMARY KEY,
                 file_id TEXT NOT NULL,
                 unique_id TEXT,
-                extra INTEGER DEFAULT 0
+                extra INTEGER DEFAULT 0,
+                channel_id TEXT
+            )
+        """)
+        c.execute("PRAGMA table_info(profile_media)")
+        pm_cols = {row[1] for row in c.fetchall()}
+        if "channel_id" not in pm_cols:
+            c.execute("ALTER TABLE profile_media ADD COLUMN channel_id TEXT")
+        c.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS channel_approved (
+                user_id TEXT PRIMARY KEY,
+                approved_at TEXT
             )
         """)
         c.execute("""
@@ -289,19 +304,62 @@ def get_blocked_count():
         return int(row[0] or 0) if row else 0
 
 
-def set_profile_file_id(image_key, file_id, unique_id=None, extra=False):
+def set_profile_file_id(image_key, file_id, unique_id=None, extra=False, channel_id=None):
     with get_conn() as conn:
         conn.execute(
             """
-            INSERT INTO profile_media (image_key, file_id, unique_id, extra)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO profile_media (image_key, file_id, unique_id, extra, channel_id)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(image_key) DO UPDATE SET
                 file_id = excluded.file_id,
-                unique_id = excluded.unique_id
+                unique_id = excluded.unique_id,
+                channel_id = excluded.channel_id
             """,
-            (image_key, file_id, unique_id, 1 if extra else 0)
+            (image_key, file_id, unique_id, 1 if extra else 0, None if channel_id is None else str(channel_id))
         )
         conn.commit()
+
+
+def get_profile_media_rows():
+    """{image_key: (file_id, extra, channel_id)}"""
+    with get_conn() as conn:
+        rows = conn.execute("SELECT image_key, file_id, extra, channel_id FROM profile_media").fetchall()
+        return {r[0]: (r[1], int(r[2] or 0), r[3]) for r in rows}
+
+
+def delete_profile_media(image_key):
+    with get_conn() as conn:
+        conn.execute("DELETE FROM profile_media WHERE image_key = ?", (image_key,))
+        conn.commit()
+
+
+def get_setting(key, default=None):
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row[0] if row and row[0] is not None else default
+
+
+def set_setting(key, value):
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, str(value))
+        )
+        conn.commit()
+
+
+def mark_channel_approved(user_id):
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO channel_approved (user_id, approved_at) VALUES (?, ?)",
+            (str(user_id), str(datetime.utcnow()))
+        )
+        conn.commit()
+
+
+def is_channel_approved(user_id):
+    with get_conn() as conn:
+        return conn.execute("SELECT 1 FROM channel_approved WHERE user_id = ?", (str(user_id),)).fetchone() is not None
 
 
 def get_profile_file_ids():
@@ -495,3 +553,112 @@ def delete_tracked_messages_by_ids(row_ids):
     with get_conn() as conn:
         conn.execute(f"DELETE FROM tracked_messages WHERE id IN ({placeholders})", list(row_ids))
         conn.commit()
+
+
+
+# =====================================================================
+#  BACKUP / RESTORE (used by the admin panel)
+# =====================================================================
+MAX_RESTORE_UNPACKED_BYTES = 600 * 1024 * 1024
+
+
+def _count(conn, table, where=""):
+    try:
+        return int(conn.execute(f"SELECT COUNT(*) FROM {table} {where}").fetchone()[0])
+    except sqlite3.Error:
+        return None
+
+
+def _summary_from_conn(conn, size_bytes):
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    return {
+        "users": _count(conn, "users"),
+        "activated": _count(conn, "users", "WHERE activated = 1"),
+        "blocked": _count(conn, "users", "WHERE blocked = 1"),
+        "profile_pictures": _count(conn, "profile_media") if "profile_media" in tables else 0,
+        "seen_images": _count(conn, "seen_images"),
+        "referrals": _count(conn, "referrals"),
+        "size_bytes": size_bytes,
+        "has_users_table": "users" in tables,
+    }
+
+
+def db_summary(path):
+    """Check a database FILE (read-only) and count its main data. Raises ValueError if unusable."""
+    conn = sqlite3.connect("file:%s?mode=ro" % _url_quote(os.path.abspath(path)), uri=True, timeout=30)
+    try:
+        try:
+            check = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        except sqlite3.DatabaseError as exc:
+            raise ValueError("Faili si database sahihi ya SQLite.") from exc
+        if check != "ok":
+            raise ValueError("Database imeharibika: " + str(check)[:100])
+        summary = _summary_from_conn(conn, os.path.getsize(path))
+        if not summary["has_users_table"]:
+            raise ValueError("Hii si database ya bot hii (hakuna jedwali la users).")
+        return summary
+    finally:
+        conn.close()
+
+
+def live_db_summary():
+    with get_conn() as conn:
+        size = os.path.getsize(DB_PATH) if os.path.exists(DB_PATH) else 0
+        return _summary_from_conn(conn, size)
+
+
+def create_backup_copy(dest_path):
+    """Consistent single-file copy of the LIVE database (includes data still sitting in the WAL)."""
+    src = sqlite3.connect(DB_PATH, timeout=60)
+    try:
+        dst = sqlite3.connect(dest_path)
+        try:
+            src.backup(dst)
+            dst.execute("PRAGMA journal_mode=DELETE")
+            dst.commit()
+        finally:
+            dst.close()
+    finally:
+        src.close()
+
+
+def compress_file(src_path, dst_path):
+    with open(src_path, "rb") as fin, gzip.open(dst_path, "wb", compresslevel=9) as fout:
+        shutil.copyfileobj(fin, fout)
+
+
+def prepare_plain_db(uploaded_path, out_path):
+    """Accepts .db or .db.gz and writes a plain SQLite file to out_path."""
+    with open(uploaded_path, "rb") as fh:
+        magic = fh.read(2)
+    if magic == b"\x1f\x8b":
+        written = 0
+        with gzip.open(uploaded_path, "rb") as fin, open(out_path, "wb") as fout:
+            while True:
+                chunk = fin.read(1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_RESTORE_UNPACKED_BYTES:
+                    raise ValueError("Faili ni kubwa mno baada ya kufunguliwa.")
+                fout.write(chunk)
+    else:
+        shutil.copyfile(uploaded_path, out_path)
+    return out_path
+
+
+def restore_from_file(plain_db_path):
+    """Replace everything in the live database with the backup. A safety copy of the current data is kept."""
+    db_summary(plain_db_path)  # validates (raises ValueError if bad)
+    if os.path.exists(DB_PATH):
+        create_backup_copy(DB_PATH + ".before_restore")
+    src = sqlite3.connect(plain_db_path, timeout=60)
+    try:
+        dst = sqlite3.connect(DB_PATH, timeout=60)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    init_db()  # adds any newer columns/tables to an older backup
