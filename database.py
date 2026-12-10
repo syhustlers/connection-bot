@@ -357,6 +357,12 @@ def mark_channel_approved(user_id):
         conn.commit()
 
 
+def clear_channel_approved():
+    with get_conn() as conn:
+        conn.execute("DELETE FROM channel_approved")
+        conn.commit()
+
+
 def is_channel_approved(user_id):
     with get_conn() as conn:
         return conn.execute("SELECT 1 FROM channel_approved WHERE user_id = ?", (str(user_id),)).fetchone() is not None
