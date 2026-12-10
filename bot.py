@@ -39,7 +39,7 @@ from database import (
     get_broadcast_users, mark_user_blocked, get_blocked_count,
     set_profile_file_id, get_profile_file_ids, get_extra_profile_keys, profile_unique_id_exists,
     get_profile_media_rows, delete_profile_media,
-    get_setting, set_setting, mark_channel_approved, is_channel_approved,
+    get_setting, set_setting, mark_channel_approved, is_channel_approved, clear_channel_approved,
     DB_PATH
 )
 
@@ -61,7 +61,7 @@ CPA_LINK = "https://tinyurl.com/Activebot"
 COUNTRY_CONFIG = {
     "Tanzania": {
         "flag": "🇹🇿",
-        "price_label": "TZ",
+        "price_label": "TSH 5,500",
         "pay_url": "https://host.stanymaxhub.online/pay/connection-bot-subscription-mwpyeqqj",
         "site_url": "https://www.exotictanzania.com",
         "site_name": "Exotic Tanzania",
@@ -69,7 +69,7 @@ COUNTRY_CONFIG = {
     },
     "Kenya": {
         "flag": "🇰🇪",
-        "price_label": "KE",
+        "price_label": "KES 270",
         "pay_url": "https://host.stanymaxhub.online/pay/connection-bot-subscription-mwrg696v",
         "site_url": "https://www.exotickenya.com",
         "site_name": "Exotic Kenya",
@@ -77,7 +77,7 @@ COUNTRY_CONFIG = {
     },
     "Uganda": {
         "flag": "🇺🇬",
-        "price_label": "UG",
+        "price_label": "UGX 9,000",
         "pay_url": "https://host.stanymaxhub.online/pay/connection-bot-subscription-mwrgfhtt",
         "site_url": "https://www.exoticuganda.com",
         "site_name": "Exotic Uganda",
@@ -85,7 +85,7 @@ COUNTRY_CONFIG = {
     },
     "Ghana": {
         "flag": "🇬🇭",
-        "price_label": "GH",
+        "price_label": "GHS 25",
         "pay_url": "https://host.stanymaxhub.online/pay/connection-bot-subscription-mwro6u2b",
         "site_url": "https://www.exoticghana.com",
         "site_name": "Exotic Ghana",
@@ -93,7 +93,7 @@ COUNTRY_CONFIG = {
     },
     "Nigeria": {
         "flag": "🇳🇬",
-        "price_label": "NG",
+        "price_label": "NGN 3,000",
         "pay_url": "https://host.stanymaxhub.online/pay/connection-bot-subscription-mwro3lcp",
         "site_url": "https://www.exoticnigeria.com",
         "site_name": "Exotic Nigeria",
@@ -101,7 +101,7 @@ COUNTRY_CONFIG = {
     },
     "Zimbabwe": {
         "flag": "🇿🇼",
-        "price_label": "ZM",
+        "price_label": "$ 3",
         "pay_url": "https://host.stanymaxhub.online/pay/connection-bot-subscription-mwrgc952",
         "site_url": "https://www.exoticzimbabwe.com",
         "site_name": "Exotic Zimbabwe",
@@ -109,7 +109,7 @@ COUNTRY_CONFIG = {
     },
     "Ethiopia": {
         "flag": "🇪🇹",
-        "price_label": "ETH",
+        "price_label": "$ 3",
         "pay_url": "https://host.stanymaxhub.online/pay/connection-bot-subscription-mwrgc952",
         "site_url": "https://www.exoticethiopia.com",
         "site_name": "Exotic Ethiopia",
@@ -119,8 +119,8 @@ COUNTRY_CONFIG = {
 
 DEFAULT_COUNTRY = "Tanzania"
 TARGET_SITE = COUNTRY_CONFIG[DEFAULT_COUNTRY]["site_url"]
-# Private channel users must join (the main bot is its admin and auto-approves join requests)
-REQUIRED_CHANNEL_LINK = os.environ.get("REQUIRED_CHANNEL_LINK") or "https://t.me/+8xPhEpddOE0yYTc0"
+# Private group users must join (the main bot is its admin, auto-approves join requests and never posts there)
+REQUIRED_CHANNEL_LINK = os.environ.get("REQUIRED_CHANNEL_LINK") or "https://t.me/+LgzgFjRE9d85OGE0"
 
 TWO_DAYS_SECONDS = 48 * 3600
 
@@ -672,12 +672,31 @@ def get_language_keyboard():
 
 
 def get_required_channel_id():
-    """Numeric id of the private channel. Set REQUIRED_CHANNEL_ID on Render, or the bot learns it by itself."""
-    raw = os.environ.get("REQUIRED_CHANNEL_ID") or get_setting("required_channel_id")
+    """Numeric id of the private group/channel users must join.
+    Set REQUIRED_CHANNEL_ID on Render, or let the bot learn it (only valid for the current link)."""
+    raw = os.environ.get("REQUIRED_CHANNEL_ID")
+    if not raw:
+        if get_setting("required_channel_link") != REQUIRED_CHANNEL_LINK:
+            return None   # the join link was changed: the old id must not be used
+        raw = get_setting("required_channel_id")
     try:
         return int(raw) if raw else None
     except (TypeError, ValueError):
         return None
+
+
+def ensure_required_channel_config():
+    """If the join link was changed, forget the old chat id and the old approvals (runs at start-up)."""
+    if get_setting("required_channel_link") != REQUIRED_CHANNEL_LINK:
+        set_setting("required_channel_id", "")
+        clear_channel_approved()
+        set_setting("required_channel_link", REQUIRED_CHANNEL_LINK)
+        logger.info("Required join link changed: old chat id and approvals were reset.")
+
+
+def remember_required_channel(chat_id):
+    set_setting("required_channel_link", REQUIRED_CHANNEL_LINK)
+    set_setting("required_channel_id", chat_id)
 
 
 def _invite_hash(link):
@@ -691,9 +710,9 @@ def same_invite_link(seen, expected):
     return len(a) >= 8 and len(b) >= 8 and (b.startswith(a) or a.startswith(b))
 
 
-async def learn_required_channel(bot, chat):
+async def learn_required_channel(bot, chat, allowed_types=("supergroup", "group")):
     """Remember the private channel's id when the admin is an admin there (proves it is really our channel)."""
-    if get_required_channel_id() is not None or getattr(chat, "type", None) != "channel" or chat.id == PROFILE_CHANNEL_ID:
+    if get_required_channel_id() is not None or getattr(chat, "type", None) not in allowed_types or chat.id == PROFILE_CHANNEL_ID:
         return False
     try:
         member = await bot.get_chat_member(chat_id=chat.id, user_id=int(ADMIN_ID))
@@ -701,13 +720,13 @@ async def learn_required_channel(bot, chat):
         return False
     if member.status not in ("creator", "administrator"):
         return False
-    set_setting("required_channel_id", chat.id)
-    logger.info(f"Required channel learned: {chat.id}")
+    remember_required_channel(chat.id)
+    logger.info(f"Required channel/group learned: {chat.id}")
     return True
 
 
 async def on_join_request(update, context):
-    """Auto-approve people who ask to join the required private channel."""
+    """Auto-approve people who ask to join the required private group. Nothing is ever posted there."""
     req = update.chat_join_request
     if not req:
         return
@@ -716,9 +735,11 @@ async def on_join_request(update, context):
         return
     if get_required_channel_id() is None:
         seen = getattr(getattr(req, "invite_link", None), "invite_link", "") or ""
-        if same_invite_link(seen, REQUIRED_CHANNEL_LINK):
-            set_setting("required_channel_id", chat.id)
-            logger.info(f"Required channel learned from join request: {chat.id}")
+        if seen:
+            if not same_invite_link(seen, REQUIRED_CHANNEL_LINK):
+                return   # request came through some other link (e.g. the old channel): not ours
+            remember_required_channel(chat.id)
+            logger.info(f"Required group learned from join request: {chat.id}")
         else:
             await learn_required_channel(context.bot, chat)
     if chat.id != get_required_channel_id():
@@ -730,11 +751,11 @@ async def on_join_request(update, context):
         logger.warning(f"Could not approve join request of {req.from_user.id}: {exc}")
 
 
-async def on_other_channel_post(update, context):
-    """A post in the required channel (by the admin) lets the bot learn that channel's id."""
-    post = update.channel_post
-    if post and post.chat:
-        await learn_required_channel(context.bot, post.chat)
+async def on_group_message_from_admin(update, context):
+    """The admin writes once in the private group so the bot learns its id. The bot never replies there."""
+    msg = update.message
+    if msg and msg.chat and get_required_channel_id() is None:
+        await learn_required_channel(context.bot, msg.chat)
 
 
 async def check_membership(bot, user_id):
@@ -747,6 +768,8 @@ async def check_membership(bot, user_id):
     try:
         member = await bot.get_chat_member(chat_id=channel_id, user_id=int(user_id))
         if member.status in ["member", "administrator", "creator"]:
+            return True
+        if member.status == "restricted" and getattr(member, "is_member", False):
             return True
     except Exception:
         pass
@@ -1015,17 +1038,17 @@ async def age_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     is_joined = await check_membership(context.bot, query.from_user.id)
     if not is_joined:
         join_text = (
-            "📢 <b>JOIN OUR OFFICIAL CHANNEL FIRST!</b>\n\n"
-            "To continue using this bot, please join our official channel below:\n\n"
+            "📢 <b>JOIN OUR OFFICIAL GROUP FIRST!</b>\n\n"
+            "To continue using this bot, please join our official group below:\n\n"
             "👉 <a href=\"" + REQUIRED_CHANNEL_LINK + "\">Join Connection TZZ</a>\n\n"
             "Once joined, tap 'Check Membership' below:"
             if lang == "en"
-            else "📢 <b>LAZIMA UJIUNGE NA CHANNEL YETU KWANZA!</b>\n\n"
-            "Ili kuendelea kutumia bot hii, tafadhali jiunge na channel yetu rasmi hapa chini:\n\n"
+            else "📢 <b>LAZIMA UJIUNGE NA GROUP YETU KWANZA!</b>\n\n"
+            "Ili kuendelea kutumia bot hii, tafadhali jiunge na group yetu rasmi hapa chini:\n\n"
             "👉 <a href=\"" + REQUIRED_CHANNEL_LINK + "\">Jiunge na Connection TZZ</a>\n\n"
             "Baada ya kujiunga, bonyeza kitufe cha 'Kagua Uanachama' hapa chini:"
         )
-        btn_join = "📢 JOIN CHANNEL" if lang == "en" else "📢 JIUNGE NA CHANNEL"
+        btn_join = "📢 JOIN GROUP" if lang == "en" else "📢 JIUNGE NA GROUP"
         btn_check = "✅ I HAVE JOINED, CONTINUE" if lang == "en" else "✅ NIMESHAJIUNGE, ENDELEA"
 
         await safe_edit_text(
@@ -1216,7 +1239,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         is_joined = await check_membership(context.bot, query.from_user.id)
         if not is_joined:
             await query.answer(
-                "⚠️ You haven't joined the channel yet!" if lang == "en" else "⚠️ Bado hujajiunga na channel! Tafadhali jiunge kwanza.",
+                "⚠️ You haven't joined the group yet!" if lang == "en" else "⚠️ Bado hujajiunga na group! Tafadhali jiunge kwanza.",
                 show_alert=True
             )
             return
@@ -1224,7 +1247,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await run_paced_loader(
             query.message,
             [
-                "<i>✅ Channel membership confirmed...</i>" if lang == "en" else "<i>✅ Uanachama wa channel umethibitishwa...</i>",
+                "<i>✅ Group membership confirmed...</i>" if lang == "en" else "<i>✅ Uanachama wa group umethibitishwa...</i>",
                 "<i>🌍 Loading country selection...</i>" if lang == "en" else "<i>🌍 Inapakia chaguo la nchi...</i>"
             ],
             delay=0.75,
@@ -2797,6 +2820,7 @@ async def on_error(update, context):
 # --- UNIFIED ASYNC MAIN RUNNER ---
 async def main():
     init_db()
+    ensure_required_channel_config()
 
     flask_thread = Thread(target=run_flask, daemon=True)
     flask_thread.start()
@@ -2805,12 +2829,13 @@ async def main():
     admin_app = ApplicationBuilder().token(ADMIN_BOT_TOKEN).build()
 
     # Main Bot Handlers
-    main_app.add_handler(CommandHandler("start", start))
-    main_app.add_handler(CommandHandler("country", cmd_country))
-    main_app.add_handler(CommandHandler("language", cmd_language))
+    # The bot answers people only in private chats - it never replies inside the join group.
+    main_app.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
+    main_app.add_handler(CommandHandler("country", cmd_country, filters=filters.ChatType.PRIVATE))
+    main_app.add_handler(CommandHandler("language", cmd_language, filters=filters.ChatType.PRIVATE))
     main_app.add_handler(CallbackQueryHandler(age_callback, pattern="^age_"))
     main_app.add_handler(CallbackQueryHandler(handle_callback))
-    main_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.UpdateType.MESSAGE, text_message_handler))
+    main_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE, text_message_handler))
     if PROFILE_CHANNEL_ID:
         main_app.add_handler(MessageHandler(
             filters.UpdateType.CHANNEL_POST & filters.Chat(chat_id=PROFILE_CHANNEL_ID) & filters.PHOTO,
@@ -2822,7 +2847,10 @@ async def main():
 
     # Admin Bot Handlers
     main_app.add_handler(ChatJoinRequestHandler(on_join_request))
-    main_app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, on_other_channel_post))
+    if str(ADMIN_ID).isdigit():
+        main_app.add_handler(MessageHandler(
+            filters.ChatType.GROUPS & filters.User(user_id=int(ADMIN_ID)), on_group_message_from_admin
+        ))
 
     admin_app.add_handler(CommandHandler("start", admin_start))
     admin_app.add_handler(CallbackQueryHandler(lambda u, c: admin_callback(u, c, main_app)))
@@ -2849,3 +2877,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+    
