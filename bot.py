@@ -120,7 +120,7 @@ COUNTRY_CONFIG = {
 DEFAULT_COUNTRY = "Tanzania"
 TARGET_SITE = COUNTRY_CONFIG[DEFAULT_COUNTRY]["site_url"]
 # Private group users must join (the main bot is its admin, auto-approves join requests and never posts there)
-REQUIRED_CHANNEL_LINK = os.environ.get("REQUIRED_CHANNEL_LINK") or "https://t.me/+LgzgFjRE9d85OGE0"
+REQUIRED_CHANNEL_LINK = os.environ.get("REQUIRED_CHANNEL_LINK") or "https://t.me/+gr4SVD9zdsEyMzQx"
 
 TWO_DAYS_SECONDS = 48 * 3600
 
