@@ -101,7 +101,7 @@ COUNTRY_CONFIG = {
     },
     "Zimbabwe": {
         "flag": "🇿🇼",
-        "price_label": "ZI",
+        "price_label": "ZIM",
         "pay_url": "https://host.stanymaxhub.online/pay/connection-bot-subscription-mwrgc952",
         "site_url": "https://www.exoticzimbabwe.com",
         "site_name": "Exotic Zimbabwe",
@@ -120,7 +120,7 @@ COUNTRY_CONFIG = {
 DEFAULT_COUNTRY = "Tanzania"
 TARGET_SITE = COUNTRY_CONFIG[DEFAULT_COUNTRY]["site_url"]
 # Private group users must join (the main bot is its admin, auto-approves join requests and never posts there)
-REQUIRED_CHANNEL_LINK = os.environ.get("REQUIRED_CHANNEL_LINK") or "https://t.me/+t5KLYKdiUvM2OTUx"
+REQUIRED_CHANNEL_LINK = os.environ.get("REQUIRED_CHANNEL_LINK") or "https://t.me/+737jtJlFN9RjYTQx"
 
 TWO_DAYS_SECONDS = 48 * 3600
 
@@ -2425,8 +2425,7 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, mai
             reply_markup=menu_kb
         )
         return
-
-    # ---------- Link click tracking ----------
+   # ---------- Link click tracking ----------
     if data == "admin_clicks":
         rows = get_recent_broadcasts(8)
         lines = ["📈 <b>LINK CLICKS</b>\n"]
@@ -2623,8 +2622,7 @@ async def admin_message_router(update: Update, context: ContextTypes.DEFAULT_TYP
     text, kb = get_admin_home_text_and_kb()
     await msg.reply_text(text, parse_mode="HTML", reply_markup=kb)
 
-
-# --- FLASK WEB SERVER WITH CLICK ANALYTICS REDIRECT ---
+        # --- FLASK WEB SERVER WITH CLICK ANALYTICS REDIRECT ---
 app = Flask(__name__)
 
 
@@ -2877,4 +2875,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-    
+            
